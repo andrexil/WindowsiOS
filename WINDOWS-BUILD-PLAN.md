@@ -125,6 +125,18 @@ smoke test tells you early. Raw `.img` is accepted by the app, so skip `hvsparse
 (the repo's packer uses `lseek(SEEK_DATA/SEEK_HOLE)`, which Windows does not implement;
 it runs under WSL if you fix WSL — see below).
 
+**Reality check (2026-11-30).** Microsoft's current Insider VHDX (`26200`) turned out to be a
+64 GiB virtual disk with the Windows volume filling all of it, and the downloaded file carried
+the NTFS sparse flag, which `Mount-DiskImage` refuses. The working sequence, scripted here:
+
+1. `dd` the VHDX to a non-sparse copy.
+2. `windows\shrink-vhd.ps1` (elevated) deletes hiberfil/pagefile and shrinks the volume to 30 GB.
+3. `qemu-img dd` copies the first 31,048 MiB into `windows11.img`.
+4. `qemu-img resize` grows the image to 32 GiB.
+5. `windows\fix_gpt.py` rewrites the backup GPT at the new end of the disk.
+
+The result boots EDK2 and reaches Windows' "Getting ready" screen under QEMU TCG.
+
 ### Route B — short Apple Silicon Mac rental (most faithful)
 
 2–4 hours on MacinCloud / Scaleway / AWS EC2 Mac (~$10–30) runs the repo's own documented
