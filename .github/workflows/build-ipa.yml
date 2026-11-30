@@ -1,0 +1,91 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  ipa:
+    runs-on: macos-26          # Apple Silicon runner; has Xcode 26.x/27.x
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode 27, else keep image default
+        run: |
+          set -euo pipefail
+          ls /Applications | grep -i '^Xcode' || true
+          latest=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "${latest:-}" ]; then sudo xcode-select -s "$latest"; fi
+          xcodebuild -version
+
+      - name: Install build tools
+        run: brew install xcodegen meson ninja pkgconf libslirp python
+
+      - name: Cache iOS dependency build
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/ios_deps_build
+            ios/deps/lib
+            ios/deps/include
+          key: ios-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build_ios_deps.sh') }}
+
+      - name: Build iOS dependencies (libffi, glib, libslirp)
+        run: ./scripts/build_ios_deps.sh
+
+      - name: Build libwinvm.a for iOS
+        run: make -j"$(sysctl -n hw.ncpu)" ios-lib
+
+      - name: Fetch StikJIT framework and idevice library
+        run: |
+          set -euo pipefail
+          mkdir -p ios/deps/idevice
+          curl -fL -o /tmp/StikJIT.xcframework.zip \
+            https://github.com/StikDebug/StikJIT/releases/download/2.0.1/StikJIT.xcframework.zip
+          echo "c376687326a785f5ed1da8caca08adc709b56919019dd751bca059b92b175d95  /tmp/StikJIT.xcframework.zip" | shasum -a 256 -c -
+          ditto -x -k /tmp/StikJIT.xcframework.zip ios/deps
+          curl -fL -o /tmp/stikjit-src.tar.gz \
+            https://codeload.github.com/StikDebug/StikJIT/tar.gz/refs/tags/2.0.1
+          echo "7fb76ab01cc9ba11ba4df900910781bb3bf1f26dc8255e767bd8b3fb203c6bf5  /tmp/stikjit-src.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/stikjit-src.tar.gz -C ios/deps/idevice --strip-components 2 \
+            StikJIT-2.0.1/idevice/idevice.h \
+            StikJIT-2.0.1/idevice/libidevice_ffi.a \
+            StikJIT-2.0.1/idevice/module.modulemap
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project-local.yml
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild \
+            -project ios/WindowsiOSLocal.xcodeproj \
+            -scheme WindowsiOSLocal \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/WindowsiOSLocal \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          app="build/WindowsiOSLocal/Build/Products/Release-iphoneos/WindowsiOSLocal.app"
+          test -d "$app"
+          rm -rf Payload WindowsiOSLocal-unsigned.ipa
+          mkdir Payload
+          cp -R "$app" Payload/
+          ditto -c -k --keepParent Payload WindowsiOSLocal-unsigned.ipa
+          ls -lh WindowsiOSLocal-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WindowsiOSLocal-unsigned-ipa
+          path: WindowsiOSLocal-unsigned.ipa
+          retention-days: 14
